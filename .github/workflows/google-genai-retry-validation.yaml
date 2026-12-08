@@ -28,7 +28,6 @@ jobs:
     env:
       BASELINE_SHA: 0ac3634d7630f07226f4bc2799d86cc6f40017ac
       FIX_SHA: ${{ github.sha }}
-      GENAI_SOURCES: langchain4j-google-genai/src/main/java
 
     steps:
       - name: Check out the proposed fix and tests
@@ -55,113 +54,13 @@ jobs:
           {
             echo "## Validation revisions"
             echo
-            echo "- Baseline production code: $BASELINE_SHA"
+            echo "- Reference baseline commit: $BASELINE_SHA"
             echo "- Proposed fix and regression tests: $FIX_SHA"
             echo "- Java: ${{ matrix.java_version }}"
-            echo "- The baseline and fixed runs use the same regression tests."
+            echo "- Historical negative control: https://github.com/volcano-code/langchain4j/actions/runs/48162974483"
+            echo "- Baseline reproduction is not repeated in this final run."
             echo
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Restore the original production code
-        run: |
-          git restore --source="$BASELINE_SHA" --worktree -- "$GENAI_SOURCES"
-          git diff --exit-code "$BASELINE_SHA" -- "$GENAI_SOURCES"
-
-      - name: Clean and compile the baseline with the regression tests
-        id: baseline_build
-        run: |
-          ./mvnw -B -ntp \
-            -pl langchain4j-google-genai -am \
-            -DskipTests -DskipITs -DembeddingsSkipDownload \
-            clean install
-
-      - name: Confirm the expected baseline failure
-        id: baseline_reproduction
-        run: |
-          set +e
-          ./mvnw -B -ntp \
-            -pl langchain4j-google-genai \
-            -Dtest=GoogleGenAiRetryTest#should_not_retry_when_max_retries_is_zero \
-            test > "$RUNNER_TEMP/google-genai-baseline.log" 2>&1
-          baseline_exit=$?
-          set -e
-
-          tail -100 "$RUNNER_TEMP/google-genai-baseline.log"
-
-          if [ "$baseline_exit" -eq 0 ]; then
-            echo "::error::The original implementation unexpectedly passed the regression."
-            exit 1
-          fi
-
-          python3 - <<'PY'
-          import os
-          import re
-          import shutil
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          report = Path(
-              "langchain4j-google-genai/target/surefire-reports/"
-              "TEST-dev.langchain4j.model.google.genai.GoogleGenAiRetryTest.xml"
-          )
-          if not report.is_file():
-              raise SystemExit(
-                  "Baseline did not produce the required Surefire XML. "
-                  "A build or test-launch failure is not a successful reproduction."
-              )
-
-          root = ET.parse(report).getroot()
-          counts = {
-              key: int(root.get(key, "0"))
-              for key in ("tests", "failures", "errors", "skipped")
-          }
-          expected = {"tests": 1, "failures": 1, "errors": 0, "skipped": 0}
-          if counts != expected:
-              raise SystemExit(f"Unexpected baseline outcome: {counts}")
-
-          cases = root.findall("testcase")
-          if len(cases) != 1:
-              raise SystemExit(f"Expected exactly one testcase, found {len(cases)}")
-          case = cases[0]
-          if case.get("name") != "should_not_retry_when_max_retries_is_zero":
-              raise SystemExit(f"Wrong baseline testcase: {case.attrib}")
-
-          failure = case.find("failure")
-          if failure is None:
-              raise SystemExit("The expected assertion failure was not recorded.")
-          message = failure.get("message", "") + "\n" + (failure.text or "")
-          if not (
-              re.search(r"expected:\s*1\b", message)
-              and re.search(r"but was:\s*2\b", message)
-          ):
-              raise SystemExit(
-                  "Baseline failed for a different reason, not the expected "
-                  "one-request versus two-request assertion:\n" + message
-              )
-
-          destination = Path(os.environ["RUNNER_TEMP"]) / "google-genai-baseline.xml"
-          shutil.copyfile(report, destination)
-          evidence = (
-              "The original production code sent **2 HTTP requests** with "
-              "maxRetries(0), while the regression expected **1**. "
-              "Surefire recorded exactly one expected assertion failure, "
-              "with no errors or skipped tests."
-          )
-          print(evidence)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write(
-                  "## Baseline reproduction - expected failure confirmed\n\n"
-                  + evidence
-                  + "\n\nThis is negative-control evidence, not a passing "
-                    "production test.\n\n"
-              )
-          PY
-
-      - name: Restore the proposed production fix
-        if: ${{ always() && steps.checkout.outcome == 'success' }}
-        run: |
-          git restore --source="$FIX_SHA" --worktree -- "$GENAI_SOURCES"
-          git diff --exit-code "$FIX_SHA" -- "$GENAI_SOURCES"
 
       - name: Clean and compile the fixed implementation
         id: fixed_build
@@ -170,14 +69,6 @@ jobs:
             -pl langchain4j-google-genai -am \
             -DskipTests -DskipITs -DembeddingsSkipDownload \
             clean install
-
-      - name: Run the new retry regression tests
-        id: regression_tests
-        run: |
-          ./mvnw -B -ntp \
-            -pl langchain4j-google-genai \
-            -Dtest=GoogleGenAiRetryTest,GoogleGenAiBatchRetryTest \
-            test
 
       - name: Run all Google GenAI unit tests
         id: module_tests
@@ -230,60 +121,112 @@ jobs:
       - name: Summarize post-fix test reports
         if: ${{ always() && steps.fixed_build.outcome == 'success' }}
         env:
-          REGRESSION_OUTCOME: ${{ steps.regression_tests.outcome }}
+          JAVA_VERSION: ${{ matrix.java_version }}
+          CURRENT_SHA: ${{ github.sha }}
           MODULE_OUTCOME: ${{ steps.module_tests.outcome }}
           CORE_MAIN_OUTCOME: ${{ steps.core_main_tests.outcome }}
           FORMATTING_OUTCOME: ${{ steps.formatting.outcome }}
         run: |
           python3 - <<'PY'
           import glob
+          import json
           import os
           import xml.etree.ElementTree as ET
 
-          modules = ("langchain4j-google-genai", "langchain4j-core", "langchain4j")
-          rows = []
-          for module in modules:
-              paths = glob.glob(f"{module}/target/surefire-reports/TEST-*.xml")
-              totals = {
-                  key: 0 for key in ("tests", "failures", "errors", "skipped")
-              }
+          baseline_run = "https://github.com/volcano-code/langchain4j/actions/runs/48162974483"
+          common = {
+              "java_version": os.environ["JAVA_VERSION"],
+              "revision": os.environ["CURRENT_SHA"],
+          }
+          keys = ("tests", "failures", "errors", "skipped")
+
+          def counts_for(paths):
+              totals = {key: 0 for key in keys}
               for path in paths:
-                  root = ET.parse(path).getroot()
-                  for key in totals:
-                      totals[key] += int(root.get(key, "0"))
-              passed = (
-                  totals["tests"] - totals["failures"]
-                  - totals["errors"] - totals["skipped"]
+                  suite = ET.parse(path).getroot()
+                  for key in keys:
+                      totals[key] += int(suite.get(key, "0"))
+              totals["passed"] = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+              return totals
+
+          modules = (
+              ("langchain4j-google-genai", os.environ["MODULE_OUTCOME"]),
+              ("langchain4j-core", os.environ["CORE_MAIN_OUTCOME"]),
+              ("langchain4j", os.environ["CORE_MAIN_OUTCOME"]),
+          )
+          module_rows = []
+          for module, outcome in modules:
+              paths = glob.glob(f"{module}/target/surefire-reports/TEST-*.xml")
+              row = {
+                  **common,
+                  "scope": "module",
+                  "module": module,
+                  "outcome": outcome,
+                  "report_files": len(paths),
+                  **counts_for(paths),
+              }
+              module_rows.append(row)
+              print("POST_FIX_SUMMARY " + json.dumps(row))
+
+          regression_rows = []
+          for name in ("GoogleGenAiRetryTest", "GoogleGenAiBatchRetryTest"):
+              paths = glob.glob(
+                  "langchain4j-google-genai/target/surefire-reports/"
+                  f"TEST-dev.langchain4j.model.google.genai.{name}.xml"
               )
-              rows.append((module, len(paths), passed, totals))
+              row = {
+                  **common,
+                  "scope": "regression_class",
+                  "class": name,
+                  "outcome": os.environ["MODULE_OUTCOME"],
+                  "report_files": len(paths),
+                  **counts_for(paths),
+              }
+              regression_rows.append(row)
+              print("POST_FIX_SUMMARY " + json.dumps(row))
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              summary.write("## Post-fix validation\n\n")
+              summary.write("## Post-fix validation of the current revision\n\n")
               summary.write(
-                  "| Stage | Outcome |\n"
-                  "| --- | --- |\n"
-                  f"| New retry regressions | {os.environ['REGRESSION_OUTCOME']} |\n"
-                  f"| Google GenAI module | {os.environ['MODULE_OUTCOME']} |\n"
+                  f"JDK: **{os.environ['JAVA_VERSION']}**; "
+                  f"revision: `{os.environ['CURRENT_SHA']}`.\n\n"
+                  "| Stage | Outcome |\n| --- | --- |\n"
+                  f"| Google GenAI module, including both new regression classes | {os.environ['MODULE_OUTCOME']} |\n"
                   f"| Core and main | {os.environ['CORE_MAIN_OUTCOME']} |\n"
                   f"| Spotless | {os.environ['FORMATTING_OUTCOME']} |\n\n"
+                  "| Module | Report files | Tests | Passed | Failures | Errors | Skipped |\n"
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
               )
-              summary.write(
-                  "| Module | Report files | Passed | Failures | Errors | Skipped |\n"
-                  "| --- | ---: | ---: | ---: | ---: | ---: |\n"
-              )
-              for module, reports, passed, counts in rows:
+              for row in module_rows:
                   summary.write(
-                      f"| {module} | {reports} | {passed} | "
-                      f"{counts['failures']} | {counts['errors']} | "
-                      f"{counts['skipped']} |\n"
+                      f"| {row['module']} | {row['report_files']} | {row['tests']} | "
+                      f"{row['passed']} | {row['failures']} | {row['errors']} | {row['skipped']} |\n"
                   )
               summary.write(
-                  "\nThese are the available post-fix Surefire reports. "
-                  "A skipped stage or missing report is not a passing result. "
-                  "The baseline reports were removed by the clean rebuild "
-                  "and are not included in these counts. "
-                  "Real-provider integration tests and other repository "
-                  "modules were not run by this workflow.\n"
+                  "\nThe following regression-class counts are included in the Google GenAI module totals, "
+                  "not an additional execution.\n\n"
+                  "| Regression class | Report files | Tests | Passed | Failures | Errors | Skipped |\n"
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+              )
+              for row in regression_rows:
+                  summary.write(
+                      f"| {row['class']} | {row['report_files']} | {row['tests']} | "
+                      f"{row['passed']} | {row['failures']} | {row['errors']} | {row['skipped']} |\n"
+                  )
+              summary.write(
+                  "\nA failed or skipped stage, or a missing report, is not a passing result. "
+                  "The clean build removed stale reports before this run.\n\n"
+                  "### Historical baseline evidence\n\n"
+                  f"[Validation run 48162974483]({baseline_run}) tested the original production code "
+                  "with the same regression on JDK 17 and JDK 21. Both observed 2 HTTP requests "
+                  "with maxRetries(0), where the assertion expected 1; each negative control had "
+                  "exactly 1 test, 1 assertion failure, 0 errors and 0 skips. "
+                  "That is previously recorded expected-failure evidence. "
+                  "This final validation run does not repeat the baseline reproduction.\n\n"
+                  "This job runs unit tests for Google GenAI, core and main. "
+                  "The separate JDK 25 job covers the full default reactor after this matrix passes. "
+                  "Real-provider integration tests are not run; unit-plus-integration-tests PR checkboxes "
+                  "must not be checked based on unit tests alone.\n"
               )
           PY
 
