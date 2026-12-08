@@ -195,6 +195,7 @@ jobs:
 
       - name: Check Java formatting
         id: formatting
+        if: ${{ always() && steps.fixed_build.outcome == 'success' }}
         run: |
           ./mvnw -B -ntp \
             -Pspotless -pl langchain4j-google-genai \
@@ -283,5 +284,98 @@ jobs:
                   "and are not included in these counts. "
                   "Real-provider integration tests and other repository "
                   "modules were not run by this workflow.\n"
+              )
+          PY
+
+  all_unit_tests:
+    name: All reactor unit tests on JDK 25
+    needs: retry_validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out the same proposed revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Run unit tests across the complete default reactor
+        id: all_units
+        run: |
+          # JDK 25 activates the root jdk21 and jdk25 module profiles, as in main.yaml.
+          # Keep upstream's ONNX model-download suppression. Do not activate run-tests,
+          # test-assertions-frameworks or real-provider integration-test lifecycles.
+          # Two reactor threads limit concurrent test JVMs on the standard runner.
+          set -o pipefail
+          ./mvnw -B -ntp -U -DembeddingsSkipDownload -T2 clean test 2>&1 | tee "$RUNNER_TEMP/all-unit-tests.log"
+
+      - name: Summarize the full reactor unit-test run
+        if: always()
+        env:
+          UNIT_STEP_OUTCOME: ${{ steps.all_units.outcome }}
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+
+          totals = {key: 0 for key in ("tests", "failures", "errors", "skipped")}
+          reports = sorted(glob.glob("**/target/surefire-reports/TEST-*.xml", recursive=True))
+          modules = set()
+          failures = []
+          for path in reports:
+              suite = ET.parse(path).getroot()
+              modules.add(path.split("/target/surefire-reports/")[0])
+              for key in totals:
+                  totals[key] += int(suite.get(key, "0"))
+              for case in suite.findall("testcase"):
+                  problem = case.find("failure")
+                  if problem is None:
+                      problem = case.find("error")
+                  if problem is not None:
+                      failures.append({
+                          "test": case.get("classname", "") + "#" + case.get("name", ""),
+                          "message": problem.get("message", ""),
+                      })
+
+          outcome = os.environ.get("UNIT_STEP_OUTCOME", "unknown")
+          counts = {
+              "outcome": outcome,
+              "report_files": len(reports),
+              "modules_with_reports": len(modules),
+              **totals,
+          }
+          print("ALL_UNIT_TESTS_SUMMARY " + json.dumps(counts))
+          for failure in failures:
+              print("UNIT_TEST_FAILURE " + json.dumps(failure))
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Full reactor unit tests (JDK 25)\n\n")
+              summary.write(f"Command outcome: **{outcome}**. Only a successful Maven exit establishes completion of the reactor.\n\n")
+              summary.write("Command: `./mvnw -B -ntp -U -DembeddingsSkipDownload -T2 clean test`\n\n")
+              summary.write("| Report files | Modules with reports | Tests | Failures | Errors | Skipped |\n")
+              summary.write("| ---: | ---: | ---: | ---: | ---: | ---: |\n")
+              summary.write(
+                  f"| {len(reports)} | {len(modules)} | {totals['tests']} | "
+                  f"{totals['failures']} | {totals['errors']} | {totals['skipped']} |\n\n"
+              )
+              summary.write(
+                  "Scope follows upstream main.yaml: JDK 25 activates the extra jdk21/jdk25 modules. "
+                  "The gpu-llama3 module keeps its upstream POM defaults, which compile production sources "
+                  "but skip test compilation/execution. GPU and TornadoVM tests were not run. "
+                  "Optional run-tests and test-assertions-frameworks profiles were not activated.\n\n"
+                  "ONNX model downloads in generate-resources were suppressed with the same property as upstream CI; "
+                  "Maven and native library dependencies may still be downloaded. "
+                  "The test lifecycle does not run Failsafe real-provider integration tests. "
+                  "No API keys are configured. A unit-plus-integration-tests PR checkbox must remain unchecked "
+                  "unless its integration-test requirement is independently satisfied.\n"
               )
           PY
