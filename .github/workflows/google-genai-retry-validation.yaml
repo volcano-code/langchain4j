@@ -1,0 +1,333 @@
+name: Google GenAI retry validation
+
+on:
+  push:
+    branches:
+      - verify/google-genai-retry-refresh
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  retry_validation:
+    name: Retry validation on JDK ${{ matrix.java_version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+      matrix:
+        java_version:
+          - "17"
+          - "21"
+
+    env:
+      BASELINE_SHA: 779187cbdad799074f29d9ef7b9ae1f5a2d742ec
+      PRODUCT_SHA: bdd9100dbf13fa8ac40a3de48e1b2fdad2cdca25
+      FIX_SHA: ${{ github.sha }}
+
+    steps:
+      - name: Check out the proposed fix and tests
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK ${{ matrix.java_version }}
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java_version }}
+          cache: maven
+
+      - name: Check the revision and workflow constraints
+        run: |
+          git merge-base --is-ancestor "$BASELINE_SHA" "$PRODUCT_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_SHA"
+          test "$(git diff --name-only "$PRODUCT_SHA" "$FIX_SHA")" = ".github/workflows/google-genai-retry-validation.yaml"
+          git diff --check "$BASELINE_SHA" "$FIX_SHA"
+          python3 .github/scripts/check-artifact-uploads.py
+          # Spotless uses origin/main as its ratchet. Align only this checkout's
+          # remote-tracking ref with the verified upstream base; no remote is changed.
+          git update-ref refs/remotes/origin/main "$BASELINE_SHA"
+          {
+            echo "## Validation revisions"
+            echo
+            echo "- Reference baseline commit: $BASELINE_SHA"
+            echo "- Product revision: $PRODUCT_SHA"
+            echo "- Revision with validation workflow: $FIX_SHA"
+            echo "- Java: ${{ matrix.java_version }}"
+            echo "- Historical negative control: https://github.com/volcano-code/langchain4j/actions/runs/48162974483"
+            echo "- Baseline reproduction is not repeated in this final run."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean and compile the fixed implementation
+        id: fixed_build
+        run: |
+          ./mvnw -B -ntp \
+            -pl langchain4j-google-genai -am \
+            -DskipTests -DskipITs -DembeddingsSkipDownload \
+            clean install
+
+      - name: Run all Google GenAI unit tests
+        id: module_tests
+        run: |
+          ./mvnw -B -ntp \
+            -pl langchain4j-google-genai \
+            test
+
+      - name: Run core and main unit tests
+        id: core_main_tests
+        run: |
+          ./mvnw -B -ntp \
+            -pl langchain4j-core,langchain4j \
+            test
+
+      - name: Check Java formatting
+        id: formatting
+        if: ${{ always() && steps.fixed_build.outcome == 'success' }}
+        run: |
+          ./mvnw -B -ntp \
+            -Pspotless -pl langchain4j-google-genai \
+            spotless:check spotless:apply
+          git diff --exit-code
+
+      - name: Print formatted source files when the formatting check fails
+        if: ${{ failure() && steps.formatting.outcome == 'failure' }}
+        run: |
+          ./mvnw -B -ntp \
+            -Pspotless -pl langchain4j-google-genai \
+            spotless:apply
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          changed = subprocess.run(
+              ["git", "diff", "--name-only", "--", "langchain4j-google-genai/src"],
+              check=True, capture_output=True, text=True,
+          ).stdout.splitlines()
+          for name in changed:
+              if not name.startswith("langchain4j-google-genai/src/"):
+                  raise SystemExit(f"Unexpected formatted path: {name}")
+              path = Path(name)
+              if path.is_file():
+                  print(
+                      "FORMATTED_FILE_JSON "
+                      + json.dumps({"path": name, "content": path.read_text(encoding="utf-8")})
+                  )
+          PY
+
+      - name: Summarize post-fix test reports
+        if: ${{ always() && steps.fixed_build.outcome == 'success' }}
+        env:
+          JAVA_VERSION: ${{ matrix.java_version }}
+          CURRENT_SHA: ${{ github.sha }}
+          MODULE_OUTCOME: ${{ steps.module_tests.outcome }}
+          CORE_MAIN_OUTCOME: ${{ steps.core_main_tests.outcome }}
+          FORMATTING_OUTCOME: ${{ steps.formatting.outcome }}
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+
+          baseline_run = "https://github.com/volcano-code/langchain4j/actions/runs/48162974483"
+          common = {
+              "java_version": os.environ["JAVA_VERSION"],
+              "revision": os.environ["CURRENT_SHA"],
+          }
+          keys = ("tests", "failures", "errors", "skipped")
+
+          def counts_for(paths):
+              totals = {key: 0 for key in keys}
+              for path in paths:
+                  suite = ET.parse(path).getroot()
+                  for key in keys:
+                      totals[key] += int(suite.get(key, "0"))
+              totals["passed"] = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+              return totals
+
+          modules = (
+              ("langchain4j-google-genai", os.environ["MODULE_OUTCOME"]),
+              ("langchain4j-core", os.environ["CORE_MAIN_OUTCOME"]),
+              ("langchain4j", os.environ["CORE_MAIN_OUTCOME"]),
+          )
+          module_rows = []
+          for module, outcome in modules:
+              paths = glob.glob(f"{module}/target/surefire-reports/TEST-*.xml")
+              row = {
+                  **common,
+                  "scope": "module",
+                  "module": module,
+                  "outcome": outcome,
+                  "report_files": len(paths),
+                  **counts_for(paths),
+              }
+              module_rows.append(row)
+              print("POST_FIX_SUMMARY " + json.dumps(row))
+
+          regression_rows = []
+          for name in ("GoogleGenAiRetryTest", "GoogleGenAiBatchRetryTest"):
+              paths = glob.glob(
+                  "langchain4j-google-genai/target/surefire-reports/"
+                  f"TEST-dev.langchain4j.model.google.genai.{name}.xml"
+              )
+              row = {
+                  **common,
+                  "scope": "regression_class",
+                  "class": name,
+                  "outcome": os.environ["MODULE_OUTCOME"],
+                  "report_files": len(paths),
+                  **counts_for(paths),
+              }
+              regression_rows.append(row)
+              print("POST_FIX_SUMMARY " + json.dumps(row))
+
+          if not all(r["tests"] > 0 for r in module_rows + regression_rows):
+              raise SystemExit("Missing test reports")
+          if [r["passed"] for r in regression_rows] != [41, 57]:
+              raise SystemExit("Regression suite did not pass in full")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Post-fix validation of the current revision\n\n")
+              summary.write(
+                  f"JDK: **{os.environ['JAVA_VERSION']}**; "
+                  f"revision: `{os.environ['CURRENT_SHA']}`.\n\n"
+                  "| Stage | Outcome |\n| --- | --- |\n"
+                  f"| Google GenAI module, including both new regression classes | {os.environ['MODULE_OUTCOME']} |\n"
+                  f"| Core and main | {os.environ['CORE_MAIN_OUTCOME']} |\n"
+                  f"| Spotless | {os.environ['FORMATTING_OUTCOME']} |\n\n"
+                  "| Module | Report files | Tests | Passed | Failures | Errors | Skipped |\n"
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+              )
+              for row in module_rows:
+                  summary.write(
+                      f"| {row['module']} | {row['report_files']} | {row['tests']} | "
+                      f"{row['passed']} | {row['failures']} | {row['errors']} | {row['skipped']} |\n"
+                  )
+              summary.write(
+                  "\nThe following regression-class counts are included in the Google GenAI module totals, "
+                  "not an additional execution.\n\n"
+                  "| Regression class | Report files | Tests | Passed | Failures | Errors | Skipped |\n"
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+              )
+              for row in regression_rows:
+                  summary.write(
+                      f"| {row['class']} | {row['report_files']} | {row['tests']} | "
+                      f"{row['passed']} | {row['failures']} | {row['errors']} | {row['skipped']} |\n"
+                  )
+              summary.write(
+                  "\nA failed or skipped stage, or a missing report, is not a passing result. "
+                  "The clean build removed stale reports before this run.\n\n"
+                  "### Historical baseline evidence\n\n"
+                  f"[Validation run 48162974483]({baseline_run}) tested the original production code "
+                  "with the same regression on JDK 17 and JDK 21. Both observed 2 HTTP requests "
+                  "with maxRetries(0), where the assertion expected 1; each negative control had "
+                  "exactly 1 test, 1 assertion failure, 0 errors and 0 skips. "
+                  "That is previously recorded expected-failure evidence. "
+                  "This final validation run does not repeat the baseline reproduction.\n\n"
+                  "This job runs unit tests for Google GenAI, core and main. "
+                  "The separate JDK 25 job covers the full default reactor in parallel. "
+                  "Real-provider integration tests are not run; unit-plus-integration-tests PR checkboxes "
+                  "must not be checked based on unit tests alone.\n"
+              )
+          PY
+
+  all_unit_tests:
+    name: All reactor unit tests on JDK 25
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out the same proposed revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Run unit tests across the complete default reactor
+        id: all_units
+        run: |
+          # JDK 25 activates the root jdk21 and jdk25 module profiles, as in main.yaml.
+          # Keep upstream's ONNX model-download suppression. Do not activate run-tests,
+          # test-assertions-frameworks or real-provider integration-test lifecycles.
+          # Two reactor threads limit concurrent test JVMs on the standard runner.
+          set -o pipefail
+          ./mvnw -B -ntp -U -DembeddingsSkipDownload -T2 clean test 2>&1 | tee "$RUNNER_TEMP/all-unit-tests.log"
+
+      - name: Summarize the full reactor unit-test run
+        if: always()
+        env:
+          UNIT_STEP_OUTCOME: ${{ steps.all_units.outcome }}
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+
+          totals = {key: 0 for key in ("tests", "failures", "errors", "skipped")}
+          reports = sorted(glob.glob("**/target/surefire-reports/TEST-*.xml", recursive=True))
+          modules = set()
+          failures = []
+          for path in reports:
+              suite = ET.parse(path).getroot()
+              modules.add(path.split("/target/surefire-reports/")[0])
+              for key in totals:
+                  totals[key] += int(suite.get(key, "0"))
+              for case in suite.findall("testcase"):
+                  problem = case.find("failure")
+                  if problem is None:
+                      problem = case.find("error")
+                  if problem is not None:
+                      failures.append({
+                          "test": case.get("classname", "") + "#" + case.get("name", ""),
+                          "message": problem.get("message", ""),
+                      })
+
+          outcome = os.environ.get("UNIT_STEP_OUTCOME", "unknown")
+          counts = {
+              "outcome": outcome,
+              "report_files": len(reports),
+              "modules_with_reports": len(modules),
+              **totals,
+          }
+          print("ALL_UNIT_TESTS_SUMMARY " + json.dumps(counts))
+          for failure in failures:
+              print("UNIT_TEST_FAILURE " + json.dumps(failure))
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Full reactor unit tests (JDK 25)\n\n")
+              summary.write(f"Command outcome: **{outcome}**. Only a successful Maven exit establishes completion of the reactor.\n\n")
+              summary.write("Command: `./mvnw -B -ntp -U -DembeddingsSkipDownload -T2 clean test`\n\n")
+              summary.write("| Report files | Modules with reports | Tests | Failures | Errors | Skipped |\n")
+              summary.write("| ---: | ---: | ---: | ---: | ---: | ---: |\n")
+              summary.write(
+                  f"| {len(reports)} | {len(modules)} | {totals['tests']} | "
+                  f"{totals['failures']} | {totals['errors']} | {totals['skipped']} |\n\n"
+              )
+              summary.write(
+                  "Scope follows upstream main.yaml: JDK 25 activates the extra jdk21/jdk25 modules. "
+                  "The gpu-llama3 module keeps its upstream POM defaults, which compile production sources "
+                  "but skip test compilation/execution. GPU and TornadoVM tests were not run. "
+                  "Optional run-tests and test-assertions-frameworks profiles were not activated.\n\n"
+                  "ONNX model downloads in generate-resources were suppressed with the same property as upstream CI; "
+                  "Maven and native library dependencies may still be downloaded. "
+                  "The test lifecycle does not run Failsafe real-provider integration tests. "
+                  "No API keys are configured. A unit-plus-integration-tests PR checkbox must remain unchecked "
+                  "unless its integration-test requirement is independently satisfied.\n"
+              )
+          PY
