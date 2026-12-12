@@ -1,0 +1,160 @@
+name: Google GenAI blocked prompt validation
+
+on:
+  push:
+    branches: [verify/google-genai-blocked-prompts]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validation:
+    if: github.repository == 'volcano-code/langchain4j'
+    name: Blocked prompt validation on JDK ${{ matrix.java }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['17', '21', '25']
+    env:
+      BASE_SHA: 779187cbdad799074f29d9ef7b9ae1f5a2d742ec
+      PRODUCT_SHA: 7cafd6685f9fde25f5b6f9f0a5bd2a7880bc2345
+      JAVA_VERSION: ${{ matrix.java }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the product and workflow revisions
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$PRODUCT_SHA"
+          git merge-base --is-ancestor "$BASE_SHA" "$PRODUCT_SHA"
+          test "$(git diff --name-status "$PRODUCT_SHA" HEAD)" = $'A\t.github/workflows/google-genai-blocked-prompts.yaml'
+          git diff --check "$BASE_SHA" HEAD
+          python3 .github/scripts/check-artifact-uploads.py
+          # Align the Spotless ratchet in this runner's checkout only.
+          git update-ref refs/remotes/origin/main "$BASE_SHA"
+          {
+            echo "## Blocked prompt validation on JDK $JAVA_VERSION"
+            echo "- Upstream base $BASE_SHA"
+            echo "- Product $PRODUCT_SHA"
+            echo "- Validation $GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      - name: Clean and build Google GenAI with its dependencies
+        id: build
+        if: matrix.java != '25'
+        run: |
+          ./mvnw -B -ntp -pl langchain4j-google-genai -am \
+            -DskipTests -DskipITs -DembeddingsSkipDownload clean install
+
+      - name: Run Google GenAI unit tests
+        id: genai
+        if: matrix.java != '25'
+        run: ./mvnw -B -ntp -pl langchain4j-google-genai test
+
+      - name: Run core and main unit tests
+        id: core
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./mvnw -B -ntp -pl langchain4j-core,langchain4j test
+
+      - name: Check formatting and verify a clean diff
+        id: formatting
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          ./mvnw -B -ntp -Pspotless -pl langchain4j-google-genai spotless:check spotless:apply
+          git diff --exit-code
+
+      - name: Show any formatting changes
+        if: ${{ failure() && steps.formatting.outcome == 'failure' }}
+        run: |
+          ./mvnw -B -ntp -Pspotless -pl langchain4j-google-genai spotless:apply
+          git diff -- langchain4j-google-genai/src
+
+      - name: Run the full default reactor
+        id: reactor
+        if: matrix.java == '25'
+        run: ./mvnw -B -ntp -U -DembeddingsSkipDownload -T2 clean test
+
+      - name: Summarize Surefire reports and check both regression classes
+        if: ${{ !cancelled() && (steps.build.outcome == 'success' || steps.reactor.outcome == 'success' || steps.reactor.outcome == 'failure') }}
+        env:
+          GENAI: ${{ steps.genai.outcome }}
+          CORE: ${{ steps.core.outcome }}
+          REACTOR: ${{ steps.reactor.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          env = os.environ
+          full = env["JAVA_VERSION"] == "25"
+          genai = "langchain4j-google-genai"
+          modules = {genai: env["GENAI"], "langchain4j-core": env["CORE"], "langchain4j": env["CORE"]}
+          pattern = "target/surefire-reports/TEST-*.xml"
+          paths = Path(".").rglob(pattern) if full else (p for m in modules for p in Path(m).glob(pattern))
+          keys = ("tests", "failures", "errors", "skipped")
+          reports = {}
+          for path in paths:
+              suite = ET.parse(path).getroot()
+              reports[path] = {k: int(suite.get(k, "0")) for k in keys}
+              for case in suite.findall("testcase"):
+                  for problem in case.findall("failure") + case.findall("error"):
+                      print("UNIT_TEST_FAILURE " + json.dumps({
+                          "test": case.get("classname", "") + "#" + case.get("name", ""),
+                          "message": problem.get("message", ""),
+                      }))
+
+          def counts(files, outcome, **labels):
+              totals = {k: sum(reports[p][k] for p in files) for k in keys}
+              passed = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+              return dict(java_version=env["JAVA_VERSION"], revision=env["GITHUB_SHA"], outcome=outcome,
+                          report_files=len(files), passed=passed, **labels, **totals)
+
+          classes = []
+          for name in ("GoogleGenAiBlockedPromptTest", "GoogleGenAiContentMapperTest"):
+              filename = f"TEST-dev.langchain4j.model.google.genai.{name}.xml"
+              files = [p for p in reports if p.parents[2] == Path(genai) and p.name == filename]
+              classes.append(counts(files, env["REACTOR"] if full else env["GENAI"],
+                                    scope="regression_class", **{"class": name}))
+
+          if full:
+              total = counts(reports, env["REACTOR"], modules_with_reports=len({p.parents[2] for p in reports}))
+              print("ALL_UNIT_TESTS_SUMMARY " + json.dumps(dict(total, regression_classes=classes)))
+              rows = [total]
+          else:
+              rows = [counts([p for p in reports if p.parents[2] == Path(m)], outcome, scope="module", module=m)
+                      for m, outcome in modules.items()]
+              for row in rows + classes:
+                  print("POST_FIX_SUMMARY " + json.dumps(row))
+
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("\n| Scope | Maven | Tests | Passed | Failures | Errors | Skipped |", file=summary)
+              print("| --- | --- | ---: | ---: | ---: | ---: | ---: |", file=summary)
+              for row in rows + classes:
+                  label = row.get("module", row.get("class", "Default reactor"))
+                  fields = ("outcome", "tests", "passed", "failures", "errors", "skipped")
+                  print("| " + label + " | " + " | ".join(str(row[k]) for k in fields) + " |", file=summary)
+              print("\nBoth class rows are included in the totals. Provider integration tests are excluded.", file=summary)
+
+          if any(r["tests"] <= 0 or r["failures"] or r["errors"] or r["outcome"] != "success" for r in rows + classes):
+              raise SystemExit("Missing reports, failed tests or unsuccessful Maven run")
+          if any(r["skipped"] for r in classes):
+              raise SystemExit("Regression classes must run without skips")
+          PY
